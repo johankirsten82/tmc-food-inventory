@@ -1,4 +1,16 @@
 /**
+ * SERVER v19 (fi-v41, 28 Nov 2026, Johan via TMC Base 'Publish food'): v18 + Deputy Admin (base VER 16 rules, Food hand-merge)
+ *   + namelookup (VER 17 Name + Surname join). GRV importStockTransfer receiver and the v15 writeRecs_ fix unchanged.
+ *   v16 10 Alfa alias stays held. No photo / report endpoints (the sample-only test stubs are not deployed).
+ */
+/**
+ * HELD GRV-RECEIVE DRAFT (21 Nov 2026, based on SERVER v14) — NOT LIVE, NEVER DEPLOY WITHOUT JOHAN / TMC BASE GO.
+ *   Adds importStockTransfer receiver for sourceApp 'grv' (see importGrvTransfer_). Everything else = v14.
+ */
+/**
+ * SERVER v15 draft (fi-v39, NOT deployed): writeRecs_ records the row number of each newly appended record, so a second
+ *   write of the same record in one request (new Services/Workshops issue: phone ho row, then pushHandovers_ queued status)
+ *   updates that row instead of appending a duplicate _Records row.
  * SERVER v14 (fi-v39): v13 Block / Reject = REMOVE merged into the fi-v38/v39 server (Services / Workshops issue
  *   destinations + held stock handover). Nothing dropped from either. SERVICE_STOCK_URL / SERVICE_STOCK_CODE /
  *   WORKSHOP_STOCK_URL / WORKSHOP_STOCK_CODE stay EMPTY until an approved deployment: Services / Workshops issues stay queued.
@@ -71,6 +83,129 @@ function importIncoming_(req) {
     var acc = merge_(store, ch, 'purshes-import', now);
     if (acc) { writeRecs_(store); try { rebuildViews_(store); } catch (e) {} }
     return { ok: true, added: acc, skipped: skipped };
+  } finally { lock.releaseLock(); }
+}
+/* ===== HELD GRV RECEIVE DRAFT (21 Nov 2026) — NOT DEPLOYED. Do not paste into the live project until Johan / TMC Base says go. =====
+   Purchases -> GRV -> Food. GRV POSTs {action:'importStockTransfer', code:GRV_IMPORT_CODE, transfer:{...}} (stock-transfer contract v1,
+   sourceApp 'grv', destinationApp 'fi'). Script Property GRV_IMPORT_CODE only (empty = receiver closed). Not TEAM_CODE, not IMPORT_CODE.
+   One lock, all-or-nothing, one writeRecs_ at the end. Food-tagged lines only, NONFOOD names skipped. Stock goes straight into the
+   name already ends with the Purchases size (e.g. "Rice 25kg"); size is optional, note only. Matching = name + unit.
+   Store Room as one 'in' movement per line (id 'grv-'+line.id). Applied transfers: kind 'grvin'. Bindings: kind 'bind', id 'grv:'+sourceItemId.
+   No double counting with the old Purchases importIncoming path (incoming 'p-'+sourceItemId):
+     - incoming already received by the storeman (status 'received' / closedBy not grv, or recvQty >= GRV qty) -> no stock, incoming left as it is;
+     - incoming last touched by an earlier GRV transfer (closedBy 'grv', or lastDelivery = an applied grvin id) -> full GRV qty, recvQty += qty;
+     - otherwise open / part-received by the storeman -> add max(0, GRV qty - recvQty), recvQty = max(recvQty, GRV qty);
+     then always status 'received', closedBy 'grv', lastDelivery = transfer id, so it leaves the storeman's Incoming list
+     (the live app only hides status 'received') and they cannot receive the rest by hand if GRV will send more later.
+   No incoming -> full GRV qty. */
+function grvImportCode_() {
+  return String(PropertiesService.getScriptProperties().getProperty('GRV_IMPORT_CODE') || '').trim();
+}
+function grvFold_(s) {   /* trim + collapse spaces + case-fold + accent-fold */
+  var t = String(s || '');
+  try { t = t.normalize('NFD'); } catch (e) {}
+  return normName_(t.replace(/[\u0300-\u036f]/g, ''));
+}
+var GRV_QTY_RE = /^\d{1,9}(\.\d{1,3})?$/;
+function grvQty_(s) { return typeof s === 'string' && GRV_QTY_RE.test(s) ? Math.round(Number(s) * 1000) : -1; }   /* integer thousandths */
+/* GRV (21 Nov): damaged = 1 (number) only when the line is damaged, else omitted. 1 / "1" / true = flag; 0 / omitted = not damaged.
+   Note only — never subtracted (qty is what GRV released). Returns 0 none, >0 damaged, -1 invalid. */
+function grvDmg_(v) {
+  if (v === undefined || v === null || v === '' || v === false) return 0;
+  if (v === true) return 1;
+  if (typeof v === 'number') return isFinite(v) && v >= 0 ? v : -1;
+  if (typeof v === 'string' && GRV_QTY_RE.test(v)) return Number(v);
+  return -1;
+}
+function grvCheck_(req) {
+  var t = req && req.transfer, idOk = function (s) { return typeof s === 'string' && /^[A-Za-z0-9_-]{4,64}$/.test(s); };
+  if (!t || typeof t !== 'object' || Array.isArray(t)) return 'bad_request';
+  if (t.destinationApp !== 'fi') return 'wrong_app';
+  if (!idOk(t.id) || t.v !== 1 || t.sourceApp !== 'grv' || t.sourceIssueId !== t.id || t.qtyScale !== 3) return 'bad_request';
+  if (typeof t.at !== 'string' || isNaN(Date.parse(t.at))) return 'bad_request';
+  if (typeof t.by !== 'string' || t.by.length > 80) return 'bad_request';
+  if (!Array.isArray(t.lines) || !t.lines.length || t.lines.length > 40) return 'bad_request';
+  var seen = {};
+  for (var i = 0; i < t.lines.length; i++) {
+    var l = t.lines[i];
+    if (!l || typeof l !== 'object' || !idOk(l.id) || !idOk(l.sourceItemId) || seen[l.id]) return 'bad_request';
+    seen[l.id] = 1;
+    if (typeof l.name !== 'string' || !l.name.trim() || l.name.length > 120) return 'bad_request';
+    if (typeof l.unit !== 'string' || l.unit.length > 20) return 'bad_request';
+    if (l.size != null && l.size !== '' && (typeof l.size !== 'string' || l.size.length > 40)) return 'bad_request';   /* optional */
+    if (l.tag != null && typeof l.tag !== 'string') return 'bad_request';
+    if (!(grvQty_(l.qty) > 0)) return 'bad_qty';
+    if (grvDmg_(l.damaged) < 0) return 'bad_request';
+  }
+  return '';
+}
+function importGrvTransfer_(req) {
+  var gc = grvImportCode_(); if (!gc || String(req.code || '').trim() !== gc) return { ok: false, error: 'bad_code' };   /* no property -> closed */
+  var why = grvCheck_(req); if (why) return { ok: false, error: why };
+  var t = req.transfer;
+  var lock = LockService.getScriptLock(); if (!lock.tryLock(25000)) return { ok: false, error: 'busy_try_again' };
+  try {
+    var store = readAll_(), now = Date.now();
+    var applied = store.map['grvin:' + t.id];
+    if (applied && !applied.del) return { ok: true, transferId: t.id, result: 'duplicate' };
+    var items = {}, binds = {}, work = {}, ch = [], out = [], created = 0, skipped = 0, noStock = 0;
+    Object.keys(store.map).forEach(function (k) { var r = store.map[k]; if (r.del || !r.data) return;
+      if (r.kind === 'i') { var d = safeParse_(r.data); if (d && d.id) items[d.id] = d; }
+      else if (r.kind === 'bind') { var b = safeParse_(r.data); if (b && b.sourceApp === 'grv') binds[b.sourceItemId] = b.itemId; } });
+    var live = function (id) { var it = items[id]; return it && it.kitchen === 'Store Room' && !it.hidden && it.cat !== 'Non-food' ? it : null; };
+    for (var i = 0; i < t.lines.length; i++) {
+      var l = t.lines[i], res = { id: l.id, sourceItemId: l.sourceItemId };
+      if ((l.tag && String(l.tag).toLowerCase() !== 'food') || isNonFood_(l.name)) { res.result = 'skipped'; skipped++; out.push(res); continue; }
+      var mid = 'grv-' + l.id;
+      if (store.map['m:' + mid] && !store.map['m:' + mid].del) { res.result = 'line_done'; noStock++; out.push(res); continue; }   /* line id already credited */
+      var q = grvQty_(l.qty), add = q;   /* thousandths */
+      /* old Purchases path: incoming p-<purchaseLineId> */
+      var incId = 'p-' + String(l.sourceItemId).replace(/^p-/, ''), inc = work[incId];
+      if (!inc) { var ir = store.map['incoming:' + incId]; if (ir && !ir.del) { var idd = safeParse_(ir.data); if (idd) inc = work[incId] = { rec: ir, d: idd, touched: false }; } }
+      if (inc) {
+        var d0 = inc.d, R = Math.round((Number(d0.recvQty) || 0) * 1000), Q = Math.round((Number(d0.qty) || 0) * 1000);
+        var byGrv = d0.closedBy === 'grv' || !!(d0.lastDelivery && (store.map['grvin:' + d0.lastDelivery] || d0.lastDelivery === t.id));
+        if (byGrv) { add = q; R = R + q; }   /* each later GRV release of this purchase adds its own qty */
+        else if (d0.status === 'received' || R >= q) add = 0;   /* storeman already received it */
+        else { add = Math.max(0, q - R); R = Math.max(R, q); }
+        if (add > 0) {   /* already-received-by-storeman lines leave the incoming record as it is */
+          d0.recvQty = R / 1000; d0.status = 'received'; d0.closedBy = 'grv'; d0.lastDelivery = t.id; inc.touched = true;
+        }
+        res.incoming = incId;
+      }
+      if (add <= 0) { res.result = 'already_received'; noStock++; out.push(res); continue; }
+      /* map to a Store Room item */
+      var itemId = binds[l.sourceItemId] && live(binds[l.sourceItemId]) ? binds[l.sourceItemId] : '';
+      if (!itemId) {
+        var nk = grvFold_(l.name), uk = grvFold_(l.unit);
+        var hits = Object.keys(items).filter(function (id) { var it = live(id); return it && grvFold_(it.name) === nk && grvFold_(it.unit) === uk; });
+        if (hits.length > 1) return { ok: false, error: 'ambiguous_item', transferId: t.id, line: l.id };   /* nothing written */
+        if (hits.length === 1) itemId = hits[0];
+        else {
+          itemId = 'grv-i-' + l.sourceItemId;
+          var oi0 = store.map['i:' + itemId];
+          if (oi0 && !oi0.del && items[itemId]) { /* our own earlier item (maybe hidden or renamed by the Admin): credit it, never overwrite or unhide */ }
+          else {
+            var ni = { id: itemId, kitchen: 'Store Room', name: l.name.trim().slice(0, 120), cat: 'Other', unit: l.unit.trim().slice(0, 20), rl: 0, src: 'grv', at: new Date(now).toISOString() };
+            var oi = store.map['i:' + itemId];
+            ch.push({ kind: 'i', id: itemId, u: Math.max(now, oi ? oi.u + 1 : 0), data: ni }); items[itemId] = ni; created++;
+          }
+        }
+        binds[l.sourceItemId] = itemId;
+        var ob = store.map['bind:grv:' + l.sourceItemId];
+        ch.push({ kind: 'bind', id: 'grv:' + l.sourceItemId, u: Math.max(now, ob ? ob.u + 1 : 0), data: { id: 'grv:' + l.sourceItemId, sourceApp: 'grv', sourceItemId: l.sourceItemId, itemId: itemId, at: new Date(now).toISOString() } });
+      }
+      var note = 'grv ' + t.id + (l.size && typeof l.size === 'string' ? ' · size ' + l.size : '') + (grvDmg_(l.damaged) > 0 ? ' · damaged' + (grvDmg_(l.damaged) === 1 ? '' : ' ' + grvDmg_(l.damaged)) + ' (in qty)' : '');
+      ch.push({ kind: 'm', id: mid, u: now, data: { id: mid, type: 'in', kitchen: 'Store Room', item: itemId, qty: add / 1000, at: t.at, by: t.by, note: note, delivery: t.id, src: 'grv', grvLine: l.id } });
+      res.result = 'credited'; res.item = itemId; res.qty = add / 1000; out.push(res);
+    }
+    Object.keys(work).forEach(function (k) { var w = work[k]; if (w.touched) ch.push({ kind: 'incoming', id: k, u: Math.max(now, (w.rec.u || 0) + 1), data: w.d }); });
+    ch.push({ kind: 'grvin', id: t.id, u: now, data: { id: t.id, v: 1, sourceApp: 'grv', at: t.at, by: t.by, receivedAt: new Date(now).toISOString(), lines: out } });
+    merge_(store, ch, 'grv-import', now);
+    writeRecs_(store);   /* once */
+    try { rebuildViews_(store); } catch (e) {}
+    var added = out.filter(function (x) { return x.result === 'credited'; }).length;
+    return { ok: true, transferId: t.id, result: 'accepted', added: added, created: created, skipped: skipped, noStock: noStock };
   } finally { lock.releaseLock(); }
 }
 /* ===== Shortages -> Purshes (resend-safe) =====
@@ -264,20 +399,21 @@ function merge_(store, changes, device, now) {
     var key = c.kind + ':' + c.id, old = store.map[key], u = Number(c.u) || 0;
     if (old && old.u >= u) return;                 // server copy is newer or same
     var rec = { key: key, kind: c.kind, id: String(c.id), u: u, del: c.del ? 1 : 0, s: now, dev: device || '',
-                data: c.del ? (c._discard === 1 ? JSON.stringify({ discarded: 1, at: new Date(now).toISOString(), dev: c._dev || '' }) : '') : JSON.stringify(c.data == null ? null : c.data), row: old ? old.row : 0 };
+                data: c.del ? (c._discard === 1 ? JSON.stringify({ discarded: 1, at: new Date(now).toISOString(), dev: c._dev || '' }) : (c.data && c.data.cx === 1 && c.kind !== 'u' ? JSON.stringify(c.data) : '')) : JSON.stringify(c.data == null ? null : c.data), row: old ? old.row : 0 };
     store.map[key] = rec; rec.dirty = true; acc++;
   });
   return acc;
 }
 function writeRecs_(store) {
-  var sh = store.sh, add = [];
+  var sh = store.sh, add = [], addR = [];
   Object.keys(store.map).forEach(function (k) {
     var r = store.map[k]; if (!r.dirty) return;
     var v = [r.key, r.kind, r.id, r.u, r.del, r.s, r.dev, r.data];
-    if (r.row) sh.getRange(r.row, 1, 1, v.length).setNumberFormat('@').setValues([v]); else add.push(v);   /* v10: plain text, Ids like 2099-01-01 stay text */
+    if (r.row) sh.getRange(r.row, 1, 1, v.length).setNumberFormat('@').setValues([v]); else { add.push(v); addR.push(r); }   /* v10: plain text, Ids like 2099-01-01 stay text */
     delete r.dirty;
   });
-  if (add.length) sh.getRange(sh.getLastRow() + 1, 1, add.length, REC_HEAD.length).setNumberFormat('@').setValues(add);
+  if (add.length) { var first = sh.getLastRow() + 1; sh.getRange(first, 1, add.length, REC_HEAD.length).setNumberFormat('@').setValues(add);
+    addR.forEach(function (r, i) { r.row = first + i; }); }   // v15: remember the new row, so a 2nd write in the same request updates it (no duplicate row)
 }
 /* v10 (TMC base security fix): NEVER send PIN secrets in a sync. Only a token phone's OWN user record keeps them; team code / legacy get none. */
 var SECRET_U = ['pinH', 'salt', 'pin'];
@@ -391,12 +527,15 @@ function staffStep_(kind, o, n) {
   var all = {}; Object.keys(o).concat(Object.keys(n)).forEach(function (k) { all[k] = 1; });
   for (var k in all) if (keys.indexOf(k) < 0 && JSON.stringify(o[k]) !== JSON.stringify(n[k])) return false;
   if (kind === 'incoming' && (Number(n.recvQty) || 0) < (Number(o.recvQty) || 0)) return false;   // receiving only goes up
+  if (kind === 'incoming' && o.closedBy === 'grv') return false;   // GRV already took this line; storeman must not receive the rest by hand
   return true;
 }
 function addOnly_(store, changes, refused) {
   return (changes || []).filter(function (c) {
     if (!c || !c.kind || c.kind === 'u') return true;
     var old = store.map[c.kind + ':' + c.id];
+    if (!c.del && depApOk_(refused.me, c.kind, old, c.data)) return true;  /* VER 16: Deputy approval of a waiting record */
+    if (c.del && depCxOk_(refused.me, c.kind, old, c)) return true;  /* VER 16: Deputy cancel of a waiting record */
     if (!c.del && !old) return true;
     if (old && !c.del && old.data === JSON.stringify(c.data == null ? null : c.data)) return true;  // same add sent again
     if (old && !old.del && !c.del && staffStep_(c.kind, safeParse_(old.data), c.data)) return true;
@@ -418,16 +557,20 @@ function logFixes_(store, who, changes) {   // one row per changed field: who, w
   });
   if (rows.length) { var sh = sheet_(FIX_LOG, FIX_HEAD); sh.getRange(sh.getLastRow() + 1, 1, rows.length, FIX_HEAD.length).setValues(rows); }
 }
-function authorize_(store, req, viaCode) {
+function authorize_(store, req, viaCode, refused) {
   var U = {}, anyAdmin = false;
   Object.keys(store.map).forEach(function (k) { var r = store.map[k]; if (r.kind !== 'u' || r.del) return; var d = safeParse_(r.data); if (!d) return; U[String(r.id)] = d;
     if (d.role === 'admin' && d.status === 'ok') anyAdmin = true; });
-  var me = U[String(req.user || '')], ok = !!(me && me.status === 'ok'), adm = !viaCode && ok && me.role === 'admin', out = [], rej = 0;
+  var me = U[String(req.user || '')], ok = !!(me && me.status === 'ok'), adm = !viaCode && ok && me.role === 'admin', dep = !viaCode && ok && isDep_(me), out = [], rej = 0;
   (req.changes || []).forEach(function (c) {
     if (!c || !c.kind) { rej++; return; }
     var id = String(c.id), d = c.data || {}, old = U[id];
     if (c.kind === 'u') {
       if (adm) { out.push(c); return; }
+      if (dep && String(c.id) !== String(me.id)) {  /* VER 16 Deputy: approve / reject a waiting person only */
+        if (c._discard || depUserOk_(old, d)) { out.push(c); return; }
+        if (refused) refused.depn = (refused.depn || 0) + 1; rej++; return;
+      }
       if (!anyAdmin && id === String(req.user) && !c.del && d.role === 'admin' && d.status === 'ok') { out.push(c); anyAdmin = true; return; }
       if (id !== String(req.user) || c.del) { rej++; return; }
       if (ok) { // own record: keep server's role/status/perms/kitchens
@@ -465,7 +608,7 @@ function noDupReq_(store, changes, refused) {
 /* v8 – permission 'add' (TMC base): when the Admin un-ticks Add, a staff phone cannot add new records (server check too).
    Missing key = allowed (existing users keep what they had). */
 function noAdd_(store, me, changes, refused) {
-  if (!me || me.role === 'admin' || !me.perms || me.perms.add !== 0) return changes;
+  if (!me || me.role === 'admin' || isDep_(me) || !me.perms || me.perms.add !== 0) return changes;  /* VER 16: a Deputy has every tick */
   return (changes || []).filter(function (c) {
     if (!c || !c.kind || c.kind === 'u' || store.map[c.kind + ':' + c.id]) return true;
     refused.add++; return false;
@@ -476,7 +619,44 @@ function noAdd_(store, me, changes, refused) {
    refused.discWhy. me comes only from a checked session (session_ refuses non-active users). Also accepts base-shaped records (admin:1, status 'active') so the base discard unit test can run. */
 function isAdm_(u) { return !!u && (u.role === 'admin' || u.admin === 1 || u.admin === true); }
 function isOn_(u) { return !!u && (u.status === 'ok' || u.status === 'active'); }
+
+/* SERVER CHANGE base VER 16 DEPUTY ADMIN (Johan 28 Nov 2026, Food hand-merge, HELD): user flag deputy:1 (never admin, never the main Admin).
+   Only the MAIN Admin's token may set or clear it; several Deputies are allowed. Status ok/wait, role admin (Food). An active Deputy's token may:
+   approve (wait -> ok, default ticks) or reject (remove) a WAITING user; approve (ap 0 -> 1) or cancel (delete, who/when/why kept in cx) a WAITING record; view photos.
+   Everything else stays Admin-only: Block/Remove active users, PIN reset, ticks, record edits, Admins, publishing. */
+function isMain_(u) { return !!u && nameKey_(u.name) === 'jakirsten' && isAdm_(u) && isOn_(u); }
+function depFlag_(u) { return !!u && (u.deputy === 1 || u.deputy === true || u.deputy === '1'); }
+function isDep_(u) { return !!u && !isAdm_(u) && isOn_(u) && depFlag_(u) && !isMain_(u); }
+function sameExcept_(a, b, skip) { var c = function (o) { var x = {}; Object.keys(o || {}).forEach(function (k) { if (skip.indexOf(k) < 0) x[k] = o[k]; }); return JSON.stringify(Object.keys(x).sort().map(function (k) { return [k, x[k]]; })); }; return c(a) === c(b); }
+function depGuard_(store, me, changes, refused) {  /* deputy flag: main Admin token only; never on an Admin / the main Admin / a not-active user */
+  var main = !!me && isAdm_(me) && isMain_(me);
+  return (changes || []).filter(function (c) {
+    if (!c || c.kind !== 'u' || c.del || !c.data) return true;
+    var o = users_(store)[String(c.id)], was = depFlag_(o), now = depFlag_(c.data);
+    if (was === now || (main && !(now && (isAdm_(c.data) || isMain_(c.data) || !isOn_(c.data))))) return true;
+    refused.disc = refused.disc || []; refused.disc.push(String(c.id)); refused.discWhy = 'deputy'; return false;
+  });
+}
+function depUserOk_(o, d) {  /* a Deputy approves a waiting person: status wait -> ok, default ticks, nothing else */
+  if (!o || !d || (o.status !== 'wait' && o.status !== 'pending') || (d.status !== 'ok' && d.status !== 'active') || isAdm_(d) || depFlag_(d) || nameKey_(d.name) === 'jakirsten') return false;
+  return sameExcept_(o, d, ['status', 'perms', 'kitchens', 'approvedAt', 'approvedBy', 'hasPin', 'pinH', 'salt']);
+}
+function depApOk_(me, kind, old, d) {
+  if (!isDep_(me) || kind === 'u' || !old || old.del || !d) return false;
+  var o; try { o = JSON.parse(old.data || 'null'); } catch (e) { return false; }
+  if (!o || !(o.ap === 0 || o.ap === '0') || d.ap !== 1 || d.apBy !== me.name) return false;
+  return sameExcept_(o, d, ['ap', 'apBy', 'apAt', 'apWhy']);
+}
+function depCxOk_(me, kind, old, c) {
+  if (!isDep_(me) || kind === 'u' || !old || old.del || !c || !c.del || !c.data) return false;
+  var o; try { o = JSON.parse(old.data || 'null'); } catch (e) { return false; }
+  if (!o || !(o.ap === 0 || o.ap === '0')) return false;
+  if (c.data.cx !== 1 || c.data.cxBy !== me.name) return false;
+  return sameExcept_(o, c.data, ['cx', 'cxBy', 'cxAt', 'cxWhy']);
+}
 function discard_(store, me, changes, refused) {
+  (changes || []).forEach(function (c) { if (c) delete c._discard; });  /* VER 16: _discard is only ever set by this function, never trusted from a phone */
+  changes = depGuard_(store, me, changes, refused);
   var U = users_(store);
   return (changes || []).filter(function (c) {
     if (!c || c.kind !== 'u') return true;
@@ -490,7 +670,7 @@ function discard_(store, me, changes, refused) {
     if (!(c.purge === 1 || (c.data && c.data.discarded === 1))) return true;   // plain deletes stay refused by merge_
     var id = String(c.id), u = U[id];
     if (!u) return false;                                                       // already gone: nothing to do
-    var why = !(me && isAdm_(me) && (me.status === undefined || isOn_(me))) ? 'admin_only_fix' : id === String(me.id) ? 'self' :
+    var why = !(me && (isAdm_(me) || (isDep_(me) && u && (u.status === 'wait' || u.status === 'pending') && !isAdm_(u))) && (me.status === undefined || isOn_(me))) ? 'admin_only_fix' : id === String(me.id) ? 'self' :  /* VER 16: a Deputy may reject a WAITING request only */
       (isAdm_(u) && !Object.keys(U).some(function (k) { return k !== id && isAdm_(U[k]) && isOn_(U[k]); })) ? 'last_admin' : '';
     if (why) { refused.disc = refused.disc || []; refused.disc.push(id); refused.discWhy = why; return false; }
     var p = props_(), all = p.getProperties();
@@ -511,7 +691,7 @@ function handle_(req) {
       me = ss.u; req.user = ss.id;
     }
     req.changes = keepHo_(store, keepPins_(store, req.changes));   // v10 pins; frozen handover canon is not replaced by a later phone edit
-    var refused = { n: 0, dup: 0, add: 0, strict: 0 };
+    var refused = { n: 0, dup: 0, add: 0, strict: 0, me: me };
     req.changes = discard_(store, viaCode || !me ? null : Object.assign({ id: String(req.user || '') }, me), req.changes, refused);   // v13: remove-on-block, Admin token only
     if (viaCode && strict_()) req.changes = (req.changes || []).filter(function (c) { if (c && c.kind === 'u') { refused.strict++; return false; } return true; });   /* v11 STRICT_TOKEN: users only via a signed-in token */
     if (viaCode) {   /* v12: with the team code only your OWN user record, and never an Admin record (no Admin edits/approvals via the code) */
@@ -523,11 +703,11 @@ function handle_(req) {
         return true;
       });
     }
-    var au = authorize_(store, req, viaCode);
+    var au = authorize_(store, req, viaCode, refused);
     var fixer = !viaCode && me && me.role === 'admin' && me.status === 'ok';   // team-code phones count as staff
     au.changes = noDupReq_(store, au.changes, refused);   // v8: one request per name
     if (!fixer) au.changes = noAdd_(store, me, addOnly_(store, au.changes, refused), refused);   // staff: adds + the 3 receiving steps only
-    logFixes_(store, fixer ? me.name + ' (Admin)' : (me ? me.name : 'team code ' + String(req.user || '')), au.changes);   // every change to a saved record is logged
+    logFixes_(store, fixer ? me.name + ' (Admin)' : (isDep_(me) ? me.name + ' (Deputy)' : (me ? me.name : 'team code ' + String(req.user || ''))), au.changes);   // every change to a saved record is logged; VER 16 Deputy changes too
     var acc = merge_(store, au.changes, req.device, now);
     var warn = '';
     if (acc) { writeRecs_(store); try { rebuildViews_(store); } catch (ve) { warn = 'views: ' + String(ve && ve.message || ve).slice(0, 200); } }
@@ -539,7 +719,9 @@ function handle_(req) {
     var res = { ok: true, now: now, accepted: acc, rejected: au.rejected, approved: au.approved, records: recs };
     if (refused.n) { res.refused = refused.n; res.refusedWhy = 'admin_only_fix'; }
     if (refused.add) { res.refused = (res.refused || 0) + refused.add; res.refusedWhy = 'not_allowed'; }
+    if (isDep_(me)) res.dep = 1;  /* VER 16: tells a Deputy phone this server knows Deputy Admin */
     if (refused.dup) { res.refused = (res.refused || 0) + refused.dup; res.refusedWhy = 'duplicate_request'; }
+    else if (refused.depn) { res.refused = (res.refused || 0) + refused.depn; res.refusedWhy = 'deputy'; }
     if (refused.strict) { res.refused = (res.refused || 0) + refused.strict; res.refusedWhy = 'need_token'; }
     if (refused.disc) { res.refused = (res.refused || 0) + refused.disc.length; res.refusedWhy = refused.discWhy; res.refusedDiscard = refused.disc; }   // v13
     if (warn) res.warn = warn;
@@ -672,13 +854,27 @@ function openStatus_(req) {
   if (req.tok) return { ok: true, status: 'ok', token: newToken_(user, dev) };
   return LEGACY_CODE ? { ok: true, status: 'ok', code: teamCode_() } : { ok: true, status: 'ok' };
 }
+function nameLookup_(req) {
+  /* SERVER v19 (VER 17 Name + Surname): probe whether a name already exists, without creating a request.
+     Lets a one-word stored name sign back in, while a brand-new one-word name is asked for a surname. */
+  var name = String(req.name || '').replace(/\s+/g, ' ').trim();
+  if (!name || name.length > 60) return { ok: false, error: 'bad_request' };
+  var U = users_(readAll_()), k = nameKey_(name), dk = dupKey_(name);
+  var named = Object.keys(U).filter(function (id) { return nameKey_(U[id].name) === k || (dk && dupKey_(U[id].name) === dk); });
+  if (!named.length) return { ok: true, exists: false, status: 'none' };
+  if (named.some(function (id) { return U[id].status === 'ok' || U[id].status === 'active'; })) return { ok: true, exists: true, status: 'ok' };
+  if (named.some(function (id) { return U[id].status === 'wait' || U[id].status === 'pending'; })) return { ok: true, exists: true, status: 'wait' };
+  return { ok: true, exists: true, status: 'denied' };
+}
 function doPost(e) {
   // Always answer with JSON, never an HTML error page.
   try {
     var body = e && e.postData && e.postData.contents;
     if (!body) return out_({ ok: false, error: 'empty_request' });
     var req; try { req = JSON.parse(body); } catch (pe) { return out_({ ok: false, error: 'bad_json' }); }
+    if (req.action === 'namelookup') return out_(nameLookup_(req));   /* v19: Name + Surname join (no write) */
     if (req.action === 'importIncoming') return out_(importIncoming_(req));
+    if (req.action === 'importStockTransfer') return out_(importGrvTransfer_(req));   /* GRV receive: GRV_IMPORT_CODE only */
     if (req.action === 'request' || req.action === 'status') {
       if (body.length > OPEN_MAX_BODY) return out_({ ok: false, error: 'too_big' });
       return out_(req.action === 'request' ? openReq_(req) : openStatus_(req));
@@ -691,7 +887,7 @@ function doPost(e) {
 }
 function doGet(e) {
   var p = (e && e.parameter) || {};
-  if (!p.code) return out_({ ok: true, app: 'TMC Food Inventory sync', hint: 'running', server: 'v14' });   // v14: version marker for the post-deploy check (no data, no code)
+  if (!p.code) return out_({ ok: true, app: 'TMC Food Inventory sync', hint: 'running', server: 'v19' });   // v14: version marker for the post-deploy check (no data, no code)
   try { return out_(handle_({ code: p.code, since: p.since, changes: [] })); }
   catch (err) { return out_({ ok: false, error: String(err) }); }
 }
@@ -743,4 +939,4 @@ function setupOnce(opt) {
     return JSON.stringify(out);
   } finally { lock.releaseLock(); }
 }
-if (typeof module !== 'undefined') module.exports = { stripRecs_: stripRecs_, keepPins_: keepPins_, keepHo_: keepHo_, readAll_: readAll_, normName_: normName_, nameKey_: nameKey_, openReq_: openReq_, openStatus_: openStatus_, handle_: handle_, merge_: merge_, rebuildViews_: rebuildViews_, importIncoming_: importIncoming_, pushShortages_: pushShortages_, pushHandovers_: pushHandovers_, handoverPayload_: handoverPayload_, qtyStr_: qtyStr_, ackLoad_: ackLoad_, ackAdd_: ackAdd_, ACK_BYTES: ACK_BYTES, setupOnce: setupOnce };
+if (typeof module !== 'undefined') module.exports = { stripRecs_: stripRecs_, keepPins_: keepPins_, keepHo_: keepHo_, readAll_: readAll_, normName_: normName_, nameKey_: nameKey_, openReq_: openReq_, openStatus_: openStatus_, handle_: handle_, merge_: merge_, rebuildViews_: rebuildViews_, importIncoming_: importIncoming_, importGrvTransfer_: importGrvTransfer_, grvCheck_: grvCheck_, grvFold_: grvFold_, handoverValid_: handoverValid_, pushShortages_: pushShortages_, pushHandovers_: pushHandovers_, handoverPayload_: handoverPayload_, qtyStr_: qtyStr_, ackLoad_: ackLoad_, ackAdd_: ackAdd_, ACK_BYTES: ACK_BYTES, setupOnce: setupOnce };
